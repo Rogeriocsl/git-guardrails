@@ -1,0 +1,61 @@
+# Copie para .github/workflows/git-guardrails.yml no seu projeto.
+# Requer a pasta .githooks/ commitada (criada por "limites.py instalar").
+name: Git Guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    env:
+      BASE_REF: ${{ github.base_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Limites e segredos
+        run: |
+          # Usa o script e os limites da branch base, para o PR não afrouxar a própria trava.
+          script="$RUNNER_TEMP/limites.py"
+          if ! git show "origin/$BASE_REF:.githooks/limites.py" > "$script" 2>/dev/null; then
+            echo "::warning::A base ainda não tem .githooks/limites.py; usando a versão deste PR."
+            cp .githooks/limites.py "$script"
+          fi
+          git show "origin/$BASE_REF:.git-guardrails.json" > "$RUNNER_TEMP/config.json" 2>/dev/null \
+            && cp "$RUNNER_TEMP/config.json" .git-guardrails.json \
+            || rm -f .git-guardrails.json
+          if ! python "$script" verificar --base "origin/$BASE_REF"; then
+            echo "::error::PR bloqueado: veja acima o limite excedido ou a credencial encontrada."
+            exit 1
+          fi
+
+      - name: Conventional Commits
+        if: success() || failure()
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          padrao='^(feat|fix|refactor|test|docs|style|perf|build|ci|chore|revert)(\([^)]*\))?!?: .+'
+          falhou=0
+          validar() {
+            if [[ "$2" == 'Revert "'* ]]; then return; fi
+            if ! [[ "$2" =~ $padrao ]] || (( ${#2} > 72 )); then
+              printf '::error::%s fora do padrão "tipo(escopo): resumo" (até 72): %s\n' "$1" "$2"
+              falhou=1
+            fi
+          }
+          validar "Título do PR" "$PR_TITLE"
+          while IFS= read -r titulo; do
+            validar "Commit" "$titulo"
+          done < <(git log --no-merges --format=%s "origin/$BASE_REF..HEAD")
+          exit $falhou
